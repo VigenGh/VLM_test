@@ -9,6 +9,7 @@ from transformers import (
     AutoModelForCausalLM,
 )
 
+from huggingface_hub import hf_hub_download
 from transformers import Trainer
 
 class SiglipQwenTrainer(Trainer):
@@ -51,8 +52,8 @@ class SiglipQwenConfig(PretrainedConfig):
         self,
         vision_model_name: str = "google/siglip-base-patch16-224",
         llm_model_name: str = "Qwen/Qwen3-0.6B",
-        vision_dim: int = 768,
-        llm_dim: int = 896,  # adjust to your Qwen3 size (e.g. 896, 1536, etc.)
+        vision_dim: int = 1152,
+        llm_dim: int = 1024,  # adjust to your Qwen3 size (e.g. 896, 1536, etc.)
         use_cls_token: bool = True,
         **kwargs,
     ):
@@ -200,6 +201,55 @@ class SiglipQwenForCausalLM(PreTrainedModel):
         return outputs
 
     # ------------------------
+    # Generation (simple)
+    # ------------------------
+    @torch.no_grad()
+    def generate(
+        self,
+        pixel_values: torch.Tensor,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        max_new_tokens: int = 64,
+        **kwargs,
+    ) -> torch.LongTensor:
+        """
+        Minimal generate: builds [vision_embeds, text_embeds] and delegates to LLM.
+        Requires `input_ids`; does not manage BOS/PAD defaults or sampling knobs.
+        """
+        device = input_ids.device
+
+        # Encode image -> vision tokens
+        vision_outputs = self.vision_model(pixel_values=pixel_values)
+        vision_tokens = vision_outputs.last_hidden_state  # (B, N_v, D_v)
+        if not self.config.use_cls_token:
+            vision_tokens = vision_tokens[:, 1:, :]
+
+        # Project to LLM hidden size
+        vision_embeds = self.projector(vision_tokens)  # (B, N_v, D_l)
+
+        # Text embeddings from LLM
+        text_embeds = self.llm.model.embed_tokens(input_ids)  # (B, T, D_l)
+
+        # Build attention masks
+        if attention_mask is None:
+            attention_mask = torch.ones_like(input_ids)
+
+        B, N_v, _ = vision_embeds.size()
+        vision_mask = torch.ones((B, N_v), dtype=attention_mask.dtype, device=device)
+
+        # Concatenate embeddings and masks
+        inputs_embeds = torch.cat([vision_embeds, text_embeds], dim=1)  # (B, N_v+T, D_l)
+        full_attention_mask = torch.cat([vision_mask, attention_mask], dim=1)  # (B, N_v+T)
+
+        # Delegate to underlying LLM
+        return self.llm.generate(
+            inputs_embeds=inputs_embeds,
+            attention_mask=full_attention_mask,
+            max_new_tokens=max_new_tokens,
+            **kwargs,
+        )
+
+    # ------------------------
     # Saving
     # ------------------------
     def save_pretrained(self, save_directory: str, **kwargs):
@@ -232,30 +282,53 @@ class SiglipQwenForCausalLM(PreTrainedModel):
     # Loading
     # ------------------------
     @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path: str, **kwargs):
-        """
-        Custom load:
-          - Load SiglipQwenConfig from 'config.json'
-          - Build model (which loads base SigLIP + Qwen from HF ids)
-          - Load projector weights from 'projector.bin' if present
-        """
-        # 1) Load config
-        config = SiglipQwenConfig.from_pretrained(pretrained_model_name_or_path)
+    def from_pretrained(
+        cls,
+        pretrained_model_name_or_path: str,
+        config: "SiglipQwenConfig | None" = None,
+        **kwargs,
+    ):
+        # 1) Load config (works with local dir or HF repo id)
+        if config is None:
+            config = SiglipQwenConfig.from_pretrained(pretrained_model_name_or_path)
 
         print("config", config)
 
-        # 2) Create model (this loads SigLIP + Qwen using their HF ids)
+        # 2) Build model (loads base SigLIP + Qwen from their HF ids)
         model = cls(config)
 
-        # 3) Load projector weights
-        projector_path = os.path.join(pretrained_model_name_or_path, "projector.bin")
-        if os.path.exists(projector_path):
+        # 3) Find projector.bin (local dir OR HF Hub)
+        projector_path = None
+
+        # Case A: local folder
+        if os.path.isdir(pretrained_model_name_or_path):
+            candidate = os.path.join(pretrained_model_name_or_path, "projector.bin")
+            if os.path.exists(candidate):
+                projector_path = candidate
+
+        # Case B: HF Hub repo id
+        if projector_path is None:
+            try:
+                projector_path = hf_hub_download(
+                    repo_id=pretrained_model_name_or_path,
+                    filename="projector.bin",
+                )
+            except Exception as e:
+                projector_path = None
+
+        # 4) Load projector weights if found
+        if projector_path is not None:
             state = torch.load(projector_path, map_location="cpu")
-            model.projector.load_state_dict(state)
+            missing, unexpected = model.projector.load_state_dict(state, strict=False)
+            if missing or unexpected:
+                print(
+                    f"[SiglipQwenForCausalLM.from_pretrained] "
+                    f"Projector loaded with missing keys {missing} and unexpected keys {unexpected}."
+                )
         else:
             print(
                 f"[SiglipQwenForCausalLM.from_pretrained] "
-                f"No projector.bin found in {pretrained_model_name_or_path}, "
+                f"No projector.bin found for {pretrained_model_name_or_path}, "
                 f"using randomly initialized projector."
             )
 

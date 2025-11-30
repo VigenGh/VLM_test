@@ -3,7 +3,11 @@
 import modal
 from datasets import load_dataset
 import os
+from pathlib import Path  # NEW
 from huggingface_hub import HfApi
+import numpy as np
+from transformers import EvalPrediction
+
 def build_text(example):
     # adapt this to the actual column names of your dataset
     question = """You are an AI that extracts data from receipt images. Return **only** a JSON object with this exact structure:
@@ -30,7 +34,7 @@ Rules:
 """
 
     answer = example["ground_truth"]
-    example["question"] = question
+    example["question"] = f"User: {question}\nAssistant:"
     example["labels"] = f"USER: {question}\nASSISTANT: {answer}"
     return example
 
@@ -51,12 +55,33 @@ image = (
     )
 )
 
+
+def compute_metrics(eval_pred: EvalPrediction):
+    logits, labels = eval_pred
+
+    # logits -> predicted token ids
+    preds = np.argmax(logits, axis=-1)
+
+    # mask out ignored labels
+    mask = labels != -100
+    correct = (preds == labels) & mask
+
+    accuracy = correct.sum() / mask.sum()
+
+    return {"token_accuracy": float(accuracy)}
+
 app = modal.App("siglip-qwen-vlm-train", image=image)
 
+# NEW: define a Modal volume + mount point inside the container
+RESULTS_DIR = Path("/results")  # everything we want to keep goes under here
+results_volume = modal.Volume.from_name(
+    "siglip-qwen-results",      # you can change this name if you like
+    create_if_missing=True,
+)
 
-# 2) Your original training code, unchanged except no __main__
+
+# 2) Your original training code
 import torch
-
 
 from transformers import (
     SiglipVisionModel,
@@ -68,7 +93,12 @@ from transformers import (
 )
 
 from pointer_app.dataset_utils import DataCollatorVLM
-from pointer_app.model_utils import SiglipQwenForCausalLM, ImageProjector, SiglipQwenConfig, SiglipQwenTrainer
+from pointer_app.model_utils import (
+    SiglipQwenForCausalLM,
+    ImageProjector,
+    SiglipQwenConfig,
+    SiglipQwenTrainer,
+)
 
 
 def run_training():
@@ -79,12 +109,11 @@ def run_training():
     train_ds = train_ds.map(build_text)
     eval_ds = eval_ds.map(build_text)
 
-
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print("Device:", device)
 
     # SigLIP vision encoder
-    vision_model_id = "google/siglip-base-patch16-224"
+    vision_model_id = "google/siglip-so400m-patch14-384"
     vision_model = SiglipVisionModel.from_pretrained(vision_model_id)
     vision_processor = AutoProcessor.from_pretrained(vision_model_id)
     vision_model.to(device)
@@ -118,7 +147,11 @@ def run_training():
     # vlm_model = SiglipQwenForCausalLM(
     #     config=config,
     # ).to(device)
-    vlm_model = SiglipQwenForCausalLM.from_pretrained("Vigen1/siglip-qwen-vlm", config=config).to(device)
+    vlm_model = SiglipQwenForCausalLM.from_pretrained(
+        "Vigen1/siglip-qwen-vlm",
+        config=config
+    ).to(device)
+
     # Initialize Weights & Biases (wandb) for HuggingFace Trainer logging
     import wandb
 
@@ -137,25 +170,32 @@ def run_training():
         reinit=True,
     )
 
+    # NEW: make Trainer outputs go into the volume as well
+    trainer_output_dir = RESULTS_DIR / "trainer_checkpoints"
+
     training_args = TrainingArguments(
-        output_dir="siglip-qwen-vlm",
-        num_train_epochs=1,
-        per_device_train_batch_size=16,
-        # gradient_accumulation_steps=4,
+        output_dir=str(trainer_output_dir),
+        num_train_epochs=3,
+        per_device_train_batch_size=6,
+        per_device_eval_batch_size=4,
+        eval_accumulation_steps=2,
+        gradient_accumulation_steps=4,
         learning_rate=1e-4,
         weight_decay=0.01,
         warmup_ratio=0.03,
-        logging_steps=10,
+        logging_steps=3,
+        eval_strategy="steps",
+        eval_steps=50,
         save_strategy="steps",
+        save_total_limit=2,
         report_to=["wandb"],
-        save_steps=1,
+        save_steps=50,
         bf16=torch.cuda.is_bf16_supported(),
         remove_unused_columns=False,
-
         push_to_hub=True,
         hub_model_id="Vigen1/siglip-qwen-vlm",  # repo name on HF
         hub_strategy="every_save",  # or "end", "checkpoint", "all_checkpoints"
-        hub_token=os.getenv("HF_TOKEN"), 
+        hub_token=os.getenv("HF_TOKEN"),
     )
 
     trainer = SiglipQwenTrainer(
@@ -164,41 +204,42 @@ def run_training():
         train_dataset=train_ds,
         eval_dataset=eval_ds,
         data_collator=data_collator,
+        compute_metrics=compute_metrics,
     )
 
     trainer.train()
-    save_dir = "siglip-qwen-vlm-final"
+
+    # NEW: final model saved into the volume
+    save_dir = RESULTS_DIR / "siglip-qwen-vlm-final"
+    save_dir.mkdir(parents=True, exist_ok=True)
     vlm_model.save_pretrained(save_dir)  # writes config.json + projector.bin
 
     api = HfApi(token=os.getenv("HF_TOKEN"))
     api.create_repo("Vigen1/siglip-qwen-vlm", exist_ok=True)
     api.upload_folder(
-        folder_path=save_dir,
+        folder_path=str(save_dir),
         repo_id="Vigen1/siglip-qwen-vlm",
         repo_type="model",
     )
+
+    # NEW: persist all writes under /results into the Modal Volume
+    results_volume.commit()
+    print(f"Saved final model to {save_dir} (inside Modal volume 'siglip-qwen-results').")
 
 
 # 3) Modal GPU function that calls your training
 @app.function(
     image=image,
     gpu="A100",          # or "L4" / "T4" depending on what you want
-    timeout=60 * 60 * 1,  # 4 hours; change if needed
-    secrets=[modal.Secret.from_name("wandb-api-key"), modal.Secret.from_name("hf_token")]
+    timeout=60 * 60 * 1,  # 1 hour; change if needed
+    secrets=[
+        modal.Secret.from_name("wandb-api-key"),
+        modal.Secret.from_name("hf_token"),
+    ],
+    volumes={str(RESULTS_DIR): results_volume},  # NEW: mount the volume
 )
 def train_vlm_remote():
     run_training()
-
-save_dir = "siglip-qwen-vlm-final"
-vlm_model.save_pretrained(save_dir)  # writes config.json + projector.bin
-
-api = HfApi(token=os.getenv("HF_TOKEN"))
-api.create_repo("Vigen1/siglip-qwen-vlm", exist_ok=True)
-api.upload_folder(
-    folder_path=save_dir,
-    repo_id="Vigen1/siglip-qwen-vlm",
-    repo_type="model",
-)
 
 
 # 4) Local entry that triggers the remote run
