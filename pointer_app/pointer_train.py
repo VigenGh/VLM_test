@@ -6,7 +6,11 @@ import os
 from pathlib import Path  # NEW
 from huggingface_hub import HfApi
 import numpy as np
+import torch
 from transformers import EvalPrediction
+import numpy as np
+from pointer_app.metrics import make_json_compute_metrics
+
 
 def build_text(example):
     # adapt this to the actual column names of your dataset
@@ -34,8 +38,9 @@ Rules:
 """
 
     answer = example["ground_truth"]
-    example["question"] = f"User: {question}\nAssistant:"
-    example["labels"] = f"USER: {question}\nASSISTANT: {answer}"
+    question = f"User: {question}\nAssistant:"
+    example["question"] = question
+    example["labels"] = f"{question}\n{answer}"
     return example
 
 
@@ -56,18 +61,28 @@ image = (
 )
 
 
-def compute_metrics(eval_pred: EvalPrediction):
-    logits, labels = eval_pred
+def preprocess_logits_for_metrics(logits, labels):
+    """
+    Runs on GPU before results are moved to CPU.
+    We convert logits -> predicted token ids here so we never
+    store full [batch, seq_len, vocab] logits in memory.
+    """
+    if isinstance(logits, tuple):
+        logits = logits[0]  # in case model returns (logits, past_key_values, ...)
+    preds = torch.argmax(logits, dim=-1)
+    preds = preds[:, -labels.shape[1]:]
+    return preds  # Trainer will move this to CPU and pass to compute_metrics
 
-    # logits -> predicted token ids
-    preds = np.argmax(logits, axis=-1)
+
+def compute_metrics(eval_pred: EvalPrediction):
+    # Now eval_pred contains (preds, labels), NOT logits
+    preds, labels = eval_pred
 
     # mask out ignored labels
     mask = labels != -100
     correct = (preds == labels) & mask
 
     accuracy = correct.sum() / mask.sum()
-
     return {"token_accuracy": float(accuracy)}
 
 app = modal.App("siglip-qwen-vlm-train", image=image)
@@ -120,12 +135,18 @@ def run_training():
 
     # Qwen LLM
     llm_id = "Qwen/Qwen3-0.6B"
-    tokenizer = AutoTokenizer.from_pretrained(llm_id)
+    tokenizer = AutoTokenizer.from_pretrained(llm_id, use_fast=True)
     llm = AutoModelForCausalLM.from_pretrained(
         llm_id,
         torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
         device_map="auto",
     )
+
+    tokenizer.padding_side = "right"
+
+    # if you added a new BOS token
+    tokenizer.add_special_tokens({"bos_token": "<|my_bos|>"})
+    llm.resize_token_embeddings(len(tokenizer))
 
     vision_dim = vision_model.config.hidden_size
     llm_dim = llm.config.hidden_size
@@ -144,13 +165,13 @@ def run_training():
         max_length=512,
     )
 
-    # vlm_model = SiglipQwenForCausalLM(
-    #     config=config,
-    # ).to(device)
-    vlm_model = SiglipQwenForCausalLM.from_pretrained(
-        "Vigen1/siglip-qwen-vlm",
-        config=config
+    vlm_model = SiglipQwenForCausalLM(
+        config=config,
     ).to(device)
+    # vlm_model = SiglipQwenForCausalLM.from_pretrained(
+    #     "Vigen1/siglip-qwen-vlm",
+    #     config=config
+    # ).to(device)
 
     # Initialize Weights & Biases (wandb) for HuggingFace Trainer logging
     import wandb
@@ -175,10 +196,9 @@ def run_training():
 
     training_args = TrainingArguments(
         output_dir=str(trainer_output_dir),
-        num_train_epochs=3,
+        num_train_epochs=15,
         per_device_train_batch_size=6,
-        per_device_eval_batch_size=4,
-        eval_accumulation_steps=2,
+        per_device_eval_batch_size=6,
         gradient_accumulation_steps=4,
         learning_rate=1e-4,
         weight_decay=0.01,
@@ -204,7 +224,8 @@ def run_training():
         train_dataset=train_ds,
         eval_dataset=eval_ds,
         data_collator=data_collator,
-        compute_metrics=compute_metrics,
+        compute_metrics=make_json_compute_metrics(tokenizer),
+        preprocess_logits_for_metrics=preprocess_logits_for_metrics
     )
 
     trainer.train()
