@@ -301,7 +301,7 @@ def preprocess_logits_for_metrics(logits, labels):
 
 from transformers.trainer_utils import EvalPrediction
 
-def make_json_compute_metrics(tokenizer):
+def make_json_compute_metrics(tokenizer, question_token_count):
 
     def compute_metrics(eval_pred: EvalPrediction):
         # EvalPrediction gives (predictions, label_ids)
@@ -317,9 +317,9 @@ def make_json_compute_metrics(tokenizer):
         predictions = np.asarray(predictions)
         label_ids = np.asarray(label_ids)
         # token_count = 128
-        token_count = 103
-        predictions = predictions[:, token_count:]
-        label_ids = label_ids[:, token_count:]
+        
+        predictions = predictions[:, question_token_count:]
+        label_ids = label_ids[:, question_token_count:]
 
         # ----------- TOKEN ACCURACY METRIC -----------
         # If predictions are logits: [batch, seq_len, vocab]
