@@ -1,24 +1,54 @@
-from datasets import load_dataset
+from __future__ import annotations
+
 import argparse
-import os
-from pathlib import Path  # NEW
-from huggingface_hub import HfApi
-import numpy as np
-import torch
-from transformers import EvalPrediction
-from metrics import make_json_compute_metrics
-import yaml
 import json
+import os
+from pathlib import Path
+from typing import Any, Dict
+
+import modal  # type: ignore[import-not-found]
+import torch
+import yaml
+from datasets import load_dataset
+from huggingface_hub import HfApi
+from transformers import EvalPrediction
 
 _PROMPTS: dict[str, object] | None = None
+BASE_DIR = Path(__file__).resolve().parent
+
+stub = modal.Stub("pointer-train")
+VOLUME_MOUNT = Path("/modal-cache")
+TRAINING_VOLUME = modal.Volume.from_name("pointer-train-volume", create_if_missing=True)
+TORCH_INDEX_URL = "https://download.pytorch.org/whl/cu121"
+
+TRAINING_IMAGE = (
+    modal.Image.debian_slim(python_version="3.10")
+    .apt_install("git")
+    .pip_install(
+        "torch==2.3.1",
+        "torchvision==0.18.1",
+        "torchaudio==2.3.1",
+        "--extra-index-url",
+        TORCH_INDEX_URL,
+    )
+    .pip_install(
+        "accelerate>=0.31.0",
+        "datasets>=2.19.0",
+        "huggingface_hub>=0.23.0",
+        "peft>=0.11.1",
+        "pillow>=10.3.0",
+        "pyyaml>=6.0.1",
+        "transformers==4.43.3",
+        "wandb>=0.17.0",
+    )
+)
 
 
 def _get_prompt_question() -> str:
     """Load `prompts.yml` once per process and return the question prompt."""
     global _PROMPTS
     if _PROMPTS is None:
-        with open("prompts.yml", "r", encoding="utf-8") as f:
-            # `safe_load` is faster + safer than the full loader.
+        with open(BASE_DIR / "prompts.yml", "r", encoding="utf-8") as f:
             _PROMPTS = yaml.safe_load(f)
     if not isinstance(_PROMPTS, dict) or "question_synthdoc" not in _PROMPTS:
         raise KeyError("`prompts.yml` must contain a top-level key: `question_synthdoc`.")
@@ -28,9 +58,8 @@ def _get_prompt_question() -> str:
     return question
 
 
-def build_text(example):
-
-    # adapt this to the actual column names of your dataset
+def build_text(example: Dict[str, Any]) -> Dict[str, Any]:
+    """Construct the text prompt/label pair used during VLM training."""
     question = _get_prompt_question()
 
     answer = example["ground_truth"]
@@ -42,12 +71,8 @@ def build_text(example):
 
 
 
-def preprocess_logits_for_metrics(logits, labels):
-    """
-    Runs on GPU before results are moved to CPU.
-    We convert logits -> predicted token ids here so we never
-    store full [batch, seq_len, vocab] logits in memory.
-    """
+def preprocess_logits_for_metrics(logits: torch.Tensor | tuple[torch.Tensor, ...], labels: torch.Tensor) -> torch.Tensor:
+    """Convert logits to predicted token IDs before moving them to CPU."""
     if isinstance(logits, tuple):
         logits = logits[0]  # in case model returns (logits, past_key_values, ...)
     preds = torch.argmax(logits, dim=-1)
@@ -55,7 +80,8 @@ def preprocess_logits_for_metrics(logits, labels):
     return preds  # Trainer will move this to CPU and pass to compute_metrics
 
 
-def compute_metrics(eval_pred: EvalPrediction):
+def compute_metrics(eval_pred: EvalPrediction) -> Dict[str, float]:
+    """Compute token-level accuracy while ignoring masked labels."""
     # Now eval_pred contains (preds, labels), NOT logits
     preds, labels = eval_pred
 
@@ -67,17 +93,7 @@ def compute_metrics(eval_pred: EvalPrediction):
     return {"token_accuracy": float(accuracy)}
 
 
-# 2) Your original training code
-import torch
-
-from transformers import (
-    SiglipVisionModel,
-    AutoProcessor,
-    AutoTokenizer,
-    AutoModelForCausalLM,
-    TrainingArguments,
-    Trainer,
-)
+from transformers import AutoProcessor, AutoTokenizer, TrainingArguments
 
 from dataset_utils import DataCollatorVLM
 from model_utils import (
@@ -111,7 +127,12 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def run_training(args: argparse.Namespace):
+def run_training(
+    args: argparse.Namespace,
+    trainer_output_dir: str | Path | None = None,
+    final_model_dir: str | Path | None = None,
+) -> None:
+    """Train the SigLIP + Qwen pointer model."""
     print("Loading dataset...")
     hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_TOKEN")
     if hf_token is None:
@@ -151,8 +172,6 @@ def run_training(args: argparse.Namespace):
     llm_id = "Qwen/Qwen3-1.7B"
     tokenizer = AutoTokenizer.from_pretrained(llm_id, use_fast=True)
 
-    question_tokenided = tokenizer(train_ds[0]["question"], return_tensors="pt")
-    question_token_count = question_tokenided.input_ids.shape[1]
     tokenizer.padding_side = "right"
 
     # if you added a new BOS token
@@ -221,7 +240,10 @@ def run_training(args: argparse.Namespace):
     )
 
     # NEW: make Trainer outputs go into the volume as well
-    trainer_output_dir = "Vigen1/siglip-qwen-vlm-spark-trainer_checkpoints"
+    trainer_output_dir = Path(
+        trainer_output_dir or "Vigen1/siglip-qwen-vlm-spark-trainer_checkpoints"
+    )
+    trainer_output_dir.mkdir(parents=True, exist_ok=True)
 
     training_args = TrainingArguments(
         output_dir=str(trainer_output_dir),
@@ -253,12 +275,13 @@ def run_training(args: argparse.Namespace):
         train_dataset=train_ds,
         eval_dataset=eval_ds,
         data_collator=data_collator,
-        compute_metrics=compute_metrics,#make_json_compute_metrics(tokenizer, question_token_count),
-        preprocess_logits_for_metrics=preprocess_logits_for_metrics
+        compute_metrics=compute_metrics,
+        preprocess_logits_for_metrics=preprocess_logits_for_metrics,
     )
 
     trainer.train()
-    save_dir = "Vigen1/siglip-qwen-vlm-spark-2b-final"
+    save_dir = Path(final_model_dir or "Vigen1/siglip-qwen-vlm-spark-2b-final")
+    save_dir.mkdir(parents=True, exist_ok=True)
     vlm_model.save_pretrained(save_dir)  # writes config.json + projector.bin
 
     api = HfApi(token=hf_token)
@@ -272,5 +295,59 @@ def run_training(args: argparse.Namespace):
     print("Training complete")
 
 
+@stub.function(
+    image=TRAINING_IMAGE,
+    gpu=modal.gpu.A10G(),
+    timeout=60 * 60 * 8,
+    secrets=[
+        modal.Secret.from_name("huggingface-token"),
+        modal.Secret.from_name("wandb-api-key"),
+    ],
+    volumes={str(VOLUME_MOUNT): TRAINING_VOLUME},
+)
+def train_remote(
+    use_lora: bool = False,
+    lora_mlp: bool = False,
+    lora_r: int = 16,
+    lora_alpha: int = 32,
+    lora_dropout: float = 0.05,
+) -> None:
+    """Remote entrypoint executed on a Modal GPU worker."""
+    os.environ.setdefault("HF_HOME", str(VOLUME_MOUNT / "hf"))
+    os.environ.setdefault("HF_DATASETS_CACHE", str(VOLUME_MOUNT / "hf" / "datasets"))
+    os.environ.setdefault("TRANSFORMERS_CACHE", str(VOLUME_MOUNT / "hf" / "transformers"))
+
+    args = argparse.Namespace(
+        use_lora=use_lora,
+        lora_mlp=lora_mlp,
+        lora_r=lora_r,
+        lora_alpha=lora_alpha,
+        lora_dropout=lora_dropout,
+    )
+    checkpoints_dir = VOLUME_MOUNT / "checkpoints"
+    final_dir = VOLUME_MOUNT / "final-model"
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
+    final_dir.mkdir(parents=True, exist_ok=True)
+    run_training(args, trainer_output_dir=checkpoints_dir, final_model_dir=final_dir)
+
+
+@stub.local_entrypoint()
+def main(
+    use_lora: bool = False,
+    lora_mlp: bool = False,
+    lora_r: int = 16,
+    lora_alpha: int = 32,
+    lora_dropout: float = 0.05,
+) -> None:
+    """Local entrypoint to trigger Modal training."""
+    train_remote.remote(
+        use_lora=use_lora,
+        lora_mlp=lora_mlp,
+        lora_r=lora_r,
+        lora_alpha=lora_alpha,
+        lora_dropout=lora_dropout,
+    )
+
+
 if __name__ == "__main__":
-    run_training(_parse_args())
+    main()
